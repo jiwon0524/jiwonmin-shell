@@ -1,28 +1,51 @@
-# jiwonmin Shell — Stage 5
+# jiwonmin Shell · 5단계
 
-Educational C11 shell implementing eleven assignment commands: `ls`, `pwd`, `cd`, `mkdir`, `rmdir`, `ln`, `cp`, `rm`, `mv`, `cat`, and `grep`.
+운영체제 팀 프로젝트로 C11을 사용해 만든 교육용 셸입니다. 파일과 디렉터리를 다루는 과제 명령 11개를 직접 구현했습니다. 셸이 제공하는 명령 외에는 `execvp()`로 외부 프로그램을 실행합니다.
 
-Ten commands are implemented in `src/commands.c`; `cd` is implemented in `src/runner.c` because it must change the shell process's working directory. Internal commands can participate in pipelines and redirection. Unknown commands fall back to `execvp()`.
+## 빌드와 실행
 
-## Build and test
+저장소의 최상위 디렉터리에서 다음 명령을 실행합니다.
 
 ```sh
-make clean && make && make test
+make
 ./deu-shell
 ```
 
-## Supported command subset
+셸을 종료하려면 `exit`를 입력합니다. 처음부터 다시 빌드하고 자동 테스트를 실행하려면 다음 명령을 사용합니다.
 
-- `ls [directory]`: lists visible names, one per line; no flags.
-- `pwd`, `cd [directory]`, `mkdir directory`, `rmdir empty-directory`.
-- `ln source link-name`, `ln -s source link-name`.
-- `cp source destination`: regular files only, no directory copies.
-- `rm file`, `mv source destination`: simple file operations, no options.
-- `cat [file ...]` and `grep pattern [file ...]`: basic text operations; `grep` matches literal substrings, not regular expressions.
-- `jobs`, `fg`, `exit`, background `&`, redirections `<`, `>`, `>>`, and pipelines `|` remain available.
+```sh
+make clean && make && make test
+```
 
-This is not a full replacement for GNU coreutils or POSIX shell utilities. In particular, command flags and recursive operations are not implemented. Job control is basic and needs interactive terminal regression testing.
+## 직접 구현한 명령
 
-## Team work
+| 사용법 | 동작 |
+| --- | --- |
+| `ls [디렉터리]` | 숨김 항목을 제외한 이름을 한 줄에 하나씩 출력합니다. |
+| `pwd` | 현재 작업 디렉터리의 경로를 출력합니다. |
+| `cd [디렉터리]` | 작업 디렉터리를 변경합니다. 인자를 생략하면 `HOME`에 지정된 경로로 이동합니다. |
+| `mkdir 디렉터리` | 디렉터리를 만듭니다. |
+| `rmdir 디렉터리` | 빈 디렉터리를 삭제합니다. |
+| `ln 원본 링크이름`, `ln -s 원본 링크이름` | 기본형은 하드 링크를, `-s`는 심볼릭 링크를 만듭니다. |
+| `cp 원본 대상` | 일반 파일을 복사합니다. |
+| `rm 파일` | 파일을 삭제합니다. |
+| `mv 원본 대상` | 파일을 이동하거나 이름을 변경합니다. |
+| `cat [파일 ...]` | 파일 내용을 차례로 출력합니다. 파일을 생략하면 표준 입력을 읽습니다. |
+| `grep 패턴 [파일 ...]` | 지정한 문자열을 포함하는 줄을 출력합니다. 파일을 생략하면 표준 입력을 읽습니다. |
 
-Assign command groups and document *actual* implementation, review, and test contributions. Do not attribute generated code to a teammate who did not write or review it.
+`cd`는 셸 프로세스 자체의 작업 디렉터리를 변경해야 하므로 [src/runner.c](src/runner.c)에서 처리합니다. 나머지 10개 명령은 [src/commands.c](src/commands.c)에 구현되어 있습니다. 표에는 각 명령이 지원하는 기본 문법을 표시했습니다. 디렉터리 재귀 복사·삭제는 지원하지 않으며, `grep`은 패턴을 일반 문자열로 해석합니다.
+
+## 파이프, 리다이렉션과 작업 제어
+
+파이프(`|`)로 앞 명령의 출력을 다음 명령에 전달할 수 있습니다. `<`는 파일에서 입력을 읽고, `>`는 출력을 파일에 덮어쓰며, `>>`는 파일 끝에 덧붙입니다. 예를 들어 저장소 최상위에서 다음 명령을 실행하면 README에서 `C11`이 들어간 줄을 찾아 결과 파일에 저장합니다.
+
+```sh
+cat README.md | grep C11 > matches.txt
+cat matches.txt
+```
+
+명령 끝에 `&`를 붙이면 백그라운드에서 실행합니다. `jobs`로 작업 목록을 확인하고 `fg`로 작업을 포그라운드로 가져올 수 있습니다. 작업 제어는 기본 기능만 구현되어 있으므로 대화형 터미널에서의 동작은 추가 검증이 필요합니다.
+
+## 팀 기여 기록
+
+명령 그룹별로 담당 범위를 나누고, 팀원이 실제로 수행한 구현·코드 리뷰·테스트를 구분해 기록합니다. 생성된 코드를 포함할 때도 각 팀원이 직접 작성하거나 검토한 범위를 명시합니다.
