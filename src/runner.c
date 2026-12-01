@@ -112,8 +112,18 @@ int runner_init(void) {
     return 0;
 }
 void runner_shutdown(void) {
-    /* Do not kill jobs implicitly: a future stage can implement explicit cleanup. */
-    if (interactive) (void)tcsetpgrp(STDIN_FILENO, shell_pgid);
+    /* Notify remaining jobs that the shell is exiting. */
+    runner_poll();
+    for (size_t i = 0; i < MAX_JOBS; ++i) {
+        if (!jobs[i].used || jobs[i].pgid <= 0) continue;
+        if (kill(-jobs[i].pgid, SIGHUP) < 0 && errno != ESRCH)
+            perror("SIGHUP");
+        if (all_stopped(&jobs[i]) &&
+            kill(-jobs[i].pgid, SIGCONT) < 0 && errno != ESRCH)
+            perror("SIGCONT");
+    }
+    if (interactive && tcsetpgrp(STDIN_FILENO, shell_pgid) < 0)
+        perror("tcsetpgrp: restore shell");
 }
 static int redirect_fd(const char *path, int target, int flags, mode_t mode) {
     int fd = open(path, flags, mode);
@@ -123,10 +133,16 @@ static int redirect_fd(const char *path, int target, int flags, mode_t mode) {
     return 0;
 }
 static int apply_redirections(const Stage *stage) {
-    if (stage->input_path && redirect_fd(stage->input_path, STDIN_FILENO, O_RDONLY, 0) < 0) return -1;
-    if (stage->output_path) {
-        int flags = O_WRONLY | O_CREAT | (stage->append_output ? O_APPEND : O_TRUNC);
-        if (redirect_fd(stage->output_path, STDOUT_FILENO, flags, 0666) < 0) return -1;
+    /* Apply in lexical order: >file 2>&1 differs from 2>&1 >file. */
+    for (size_t i = 0; i < stage->redir_count; ++i) {
+        const Redirection *r = &stage->redirs[i];
+        if (r->type == REDIR_DUP_STDERR) {
+            if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0) { perror("dup2"); return -1; }
+            continue;
+        }
+        int flags = r->type == REDIR_INPUT ? O_RDONLY :
+            O_WRONLY | O_CREAT | (r->type == REDIR_APPEND ? O_APPEND : O_TRUNC);
+        if (redirect_fd(r->path, r->fd, flags, 0666) < 0) return -1;
     }
     return 0;
 }
@@ -141,18 +157,60 @@ static int builtin(const Stage *stage, int *exit_requested) {
         const char *target = stage->argc == 2 ? stage->argv[1] : getenv("HOME");
         if (!target) { fputs("cd: HOME is not set\n", stderr); return 1; }
         if (chdir(target) < 0) { perror("cd"); return 1; }
+        char *cwd = getcwd(NULL, 0);
+        if (!cwd) { perror("getcwd"); return 1; }
+        int ok = setenv("PWD", cwd, 1);
+        free(cwd);
+        if (ok < 0) { perror("setenv PWD"); return 1; }
+        return 0;
+    }
+    if (!strcmp(cmd, "export")) {
+        if (stage->argc < 2) { fputs("사용법: export NAME=VALUE [...]\n", stderr); return 2; }
+        for (size_t i = 1; i < stage->argc; ++i) {
+            const char *arg = stage->argv[i];
+            const char *eq = strchr(arg, '=');
+            size_t n = eq ? (size_t)(eq - arg) : 0;
+            if (!n || !( (arg[0] >= 'A' && arg[0] <= 'Z') ||
+                          (arg[0] >= 'a' && arg[0] <= 'z') || arg[0] == '_')) {
+                fputs("export: NAME=VALUE 형식이 필요합니다.\n", stderr); return 2;
+            }
+            for (size_t j=1;j<n;++j)
+                if (!((arg[j]>='A' && arg[j]<='Z') || (arg[j]>='a' && arg[j]<='z') ||
+                      (arg[j]>='0' && arg[j]<='9') || arg[j]=='_')) {
+                    fputs("export: 잘못된 변수 이름\n", stderr); return 2;
+                }
+            char *name = strndup(arg, n);
+            if (!name) { perror("export"); return 1; }
+            int rc = setenv(name, eq + 1, 1);
+            free(name);
+            if (rc) { perror("export"); return 1; }
+        }
+        return 0;
+    }
+    if (!strcmp(cmd, "unset")) {
+        if (stage->argc < 2) { fputs("사용법: unset NAME [...]\n", stderr); return 2; }
+        for (size_t i=1;i<stage->argc;++i)
+            if (unsetenv(stage->argv[i]) < 0) { perror("unset"); return 1; }
+        return 0;
+    }
+    if (!strcmp(cmd, "env")) {
+        if (stage->argc != 1) { fputs("사용법: env\n", stderr); return 2; }
+        extern char **environ;
+        for (char **p = environ; *p; ++p) puts(*p);
         return 0;
     }
     return -1;
 }
 static int wait_foreground(Job *job) {
     int status;
+    int wait_error = 0;
     for (;;) {
         if (all_done(job) || all_stopped(job)) break;
         pid_t pid = waitpid(-job->pgid, &status, WUNTRACED | WCONTINUED);
         if (pid < 0) {
             if (errno == EINTR) continue;
             if (errno != ECHILD) perror("waitpid");
+            wait_error = 1;
             break;
         }
         record_status(job, pid, status);
@@ -165,6 +223,7 @@ static int wait_foreground(Job *job) {
         printf("[%d] Stopped\n", job->id);
         return 128 + SIGTSTP;
     }
+    if (wait_error) return 1;
     int result = job->last_status;
     job->used = 0;
     return result;
@@ -190,9 +249,18 @@ static int foreground_job(const Stage *stage) {
             if (jobs[i].used && (!job || jobs[i].id > job->id)) job = &jobs[i];
     }
     if (!job) { fputs("fg: no such job\n", stderr); return 1; }
-    if (interactive && tcsetpgrp(STDIN_FILENO, job->pgid) < 0) perror("tcsetpgrp");
-    if (kill(-job->pgid, SIGCONT) < 0) perror("SIGCONT");
-    for (size_t i = 0; i < job->count; ++i) if (job->state[i] == 1) job->state[i] = 0;
+    if (interactive && tcsetpgrp(STDIN_FILENO, job->pgid) < 0) {
+        perror("tcsetpgrp");
+        return 1;
+    }
+    if (kill(-job->pgid, SIGCONT) < 0) {
+        perror("SIGCONT");
+        if (interactive && tcsetpgrp(STDIN_FILENO, shell_pgid) < 0)
+            perror("tcsetpgrp: restore shell");
+        return 1;
+    }
+    for (size_t i = 0; i < job->count; ++i)
+        if (job->state[i] == 1) job->state[i] = 0;
     return wait_foreground(job);
 }
 int runner_execute(const Plan *plan, int *exit_requested) {
@@ -200,10 +268,11 @@ int runner_execute(const Plan *plan, int *exit_requested) {
     if (!plan->count) return 0;
     const Stage *first = &plan->stages[0];
     int is_builtin = !strcmp(first->argv[0], "cd") || !strcmp(first->argv[0], "exit") ||
-                     !strcmp(first->argv[0], "jobs") || !strcmp(first->argv[0], "fg");
+                     !strcmp(first->argv[0], "jobs") || !strcmp(first->argv[0], "fg") ||
+                     !strcmp(first->argv[0], "export") || !strcmp(first->argv[0], "unset");
     if (plan->count == 1 && is_builtin && !plan->background) {
-        if (first->input_path || first->output_path) {
-            fputs("deu-shell: redirection of parent builtins is not supported\n", stderr); return 2;
+        if (first->redir_count) {
+            fputs("jiwonmin-shell: redirection of parent builtins is not supported\n", stderr); return 2;
         }
         if (!strcmp(first->argv[0], "jobs")) {
             if (first->argc != 1) { fputs("jobs: no arguments supported\n", stderr); return 2; }
@@ -213,7 +282,7 @@ int runner_execute(const Plan *plan, int *exit_requested) {
         return builtin(first, exit_requested);
     }
     Job *job = allocate_job();
-    if (!job) { fputs("deu-shell: job table full\n", stderr); return 1; }
+    if (!job) { fputs("jiwonmin-shell: job table full\n", stderr); return 1; }
     int previous_read = -1;
     for (size_t i = 0; i < plan->count; ++i) {
         int link[2] = {-1, -1};
@@ -229,7 +298,10 @@ int runner_execute(const Plan *plan, int *exit_requested) {
         }
         if (pid == 0) {
             pid_t group = job->pgid ? job->pgid : getpid();
-            (void)setpgid(0, group);
+            if (setpgid(0, group) < 0) {
+                perror("setpgid: child");
+                _exit(1);
+            }
             default_signal(SIGINT); default_signal(SIGQUIT); default_signal(SIGTSTP);
             default_signal(SIGTTIN); default_signal(SIGTTOU);
             if (previous_read >= 0 && dup2(previous_read, STDIN_FILENO) < 0) { perror("dup2"); _exit(1); }
@@ -245,11 +317,18 @@ int runner_execute(const Plan *plan, int *exit_requested) {
             code = commands_execute((int)stage->argc, stage->argv);
             if (code >= 0) { fflush(stdout); fflush(stderr); _exit(code); }
             execvp(stage->argv[0], stage->argv);
-            fprintf(stderr, "deu-shell: %s: %s\n", stage->argv[0], strerror(errno));
+            fprintf(stderr, "jiwonmin-shell: %s: %s\n", stage->argv[0], strerror(errno));
             _exit(errno == ENOENT ? 127 : 126);
         }
         if (!job->pgid) job->pgid = pid;
-        (void)setpgid(pid, job->pgid);
+        /* Both parent and child attempt setpgid to close the fork race.
+           EACCES means the child has already executed its program. */
+        if (setpgid(pid, job->pgid) < 0 &&
+            errno != EACCES && errno != ESRCH) {
+            perror("setpgid: parent");
+            job->pids[job->count++] = pid;
+            goto launch_error;
+        }
         job->pids[job->count++] = pid;
         job->last_pid = pid;
         if (previous_read >= 0) close(previous_read);
@@ -261,11 +340,16 @@ int runner_execute(const Plan *plan, int *exit_requested) {
         printf("[%d] %ld\n", job->id, (long)job->pgid);
         return 0;
     }
-    if (interactive && tcsetpgrp(STDIN_FILENO, job->pgid) < 0) perror("tcsetpgrp");
+    if (interactive && tcsetpgrp(STDIN_FILENO, job->pgid) < 0) {
+        perror("tcsetpgrp");
+        goto launch_error;
+    }
     return wait_foreground(job);
 launch_error:
     if (previous_read >= 0) close(previous_read);
     if (job->pgid > 0) (void)kill(-job->pgid, SIGTERM);
+    if (interactive && tcsetpgrp(STDIN_FILENO, shell_pgid) < 0)
+        perror("tcsetpgrp: restore shell");
     for (size_t i = 0; i < job->count; ++i) {
         int status;
         while (waitpid(job->pids[i], &status, 0) < 0 && errno == EINTR) {}

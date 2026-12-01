@@ -1,133 +1,59 @@
-#define _POSIX_C_SOURCE 200809L
 #include "commands.h"
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include "commands_internal.h"
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <stdio.h>
+#include "screenshot.h"
 
-static int usage(const char *cmd, const char *how) {
-    fprintf(stderr, "%s: usage: %s\n", cmd, how); return 2;
-}
-static int error_path(const char *path) { perror(path); return 1; }
-static int copy_stream(int input, int output) {
-    char buf[8192]; ssize_t n;
-    while ((n = read(input, buf, sizeof(buf))) > 0) {
-        ssize_t pos = 0;
-        while (pos < n) {
-            ssize_t w = write(output, buf + pos, (size_t)(n - pos));
-            if (w < 0) { if (errno == EINTR) continue; perror("write"); return 1; }
-            pos += w;
-        }
-    }
-    if (n < 0) { perror("read"); return 1; }
-    return 0;
-}
-static int command_pwd(int argc, char *const *argv) {
-    if (argc != 1) return usage("pwd", "pwd");
+static int command_help(int argc, char *const *argv) {
     (void)argv;
-    char *path = getcwd(NULL, 0);
-    if (!path) return error_path("getcwd");
-    puts(path); free(path); return 0;
-}
-static int command_ls(int argc, char *const *argv) {
-    if (argc > 2) return usage("ls", "ls [directory]");
-    const char *path = argc == 2 ? argv[1] : ".";
-    DIR *dir = opendir(path);
-    if (!dir) return error_path(path);
-    struct dirent *entry;
-    while ((entry = readdir(dir))) {
-        if (entry->d_name[0] == '.') continue;
-        puts(entry->d_name);
+    if (argc != 1) {
+        fputs("사용법: help\n", stderr);
+        return 2;
     }
-    if (closedir(dir) < 0) return error_path(path);
+    puts("========== Jiwonmin Shell 명령어 도움말 ==========");
+    puts("[파일 및 디렉터리]");
+    puts("ls [경로]          : 파일 및 디렉터리 목록 출력");
+    puts("pwd                : 현재 작업 디렉터리 출력");
+    puts("cd [경로]          : 작업 디렉터리 변경");
+    puts("mkdir 경로         : 디렉터리 생성");
+    puts("rmdir 경로         : 빈 디렉터리 삭제");
+    puts("ln 원본 링크       : 링크 생성 (-s: 심볼릭 링크)");
+    puts("cp 원본 대상       : 파일 복사");
+    puts("rm 파일            : 파일 삭제");
+    puts("mv 원본 대상       : 파일 이동");
+    puts("cat [파일 ...]     : 파일 내용 출력");
+    puts("grep 문자열 [파일] : 문자열 검색 (정규식 미지원)");
+    puts("[쉘 제어]");
+    puts("history [개수]     : 이전 명령어 목록 (최근 개수만 표시)");
+    puts("history -c        : 명령어 기록 삭제");
+    puts("!! / !번호        : 이전 명령어 재실행");
+    puts("jobs               : 작업 목록 확인");
+    puts("fg [작업번호]      : 작업을 포그라운드로 전환");
+    puts("export NAME=VALUE  : 환경변수 설정");
+    puts("unset NAME         : 환경변수 삭제");
+    puts("env                : 환경변수 목록 출력");
+    puts("$NAME / ${NAME}    : 환경변수 값 치환 (작은따옴표 제외)");
+    puts("$?                 : 직전 명령어 종료 상태");
+    puts("exit               : 쉘 종료");
+    puts("help               : 이 도움말 출력");
+    puts("[화면 캡처 - X11]");
+    puts("jiwonmin           : 전체 화면 PNG 캡처");
+    puts("jiwonmin -d 3      : 3초 후 캡처");
+    puts("jiwonmin -o 파일   : 지정한 파일 경로에 저장");
+    puts("[특수 기능]");
+    puts("| : 파이프  < : 입력 재지향  > : 출력 재지향");
+    puts(">> : 출력 추가  & : 백그라운드 실행");
+    puts("Ctrl+C : 인터럽트  Ctrl+Z : 일시정지");
+    puts("※ 일부 명령어는 기본 기능만 지원하며 옵션이 제한됩니다.");
+    puts("=================================================");
     return 0;
 }
-static int command_mkdir(int argc, char *const *argv) {
-    if (argc != 2) return usage("mkdir", "mkdir directory");
-    return mkdir(argv[1], 0777) < 0 ? error_path(argv[1]) : 0;
-}
-static int command_rmdir(int argc, char *const *argv) {
-    if (argc != 2) return usage("rmdir", "rmdir empty-directory");
-    return rmdir(argv[1]) < 0 ? error_path(argv[1]) : 0;
-}
-static int command_ln(int argc, char *const *argv) {
-    if (argc == 4 && !strcmp(argv[1], "-s"))
-        return symlink(argv[2], argv[3]) < 0 ? error_path(argv[3]) : 0;
-    if (argc == 3)
-        return link(argv[1], argv[2]) < 0 ? error_path(argv[2]) : 0;
-    return usage("ln", "ln [-s] source link-name");
-}
-static int command_rm(int argc, char *const *argv) {
-    if (argc != 2) return usage("rm", "rm file");
-    return unlink(argv[1]) < 0 ? error_path(argv[1]) : 0;
-}
-static int command_mv(int argc, char *const *argv) {
-    if (argc != 3) return usage("mv", "mv source destination");
-    return rename(argv[1], argv[2]) < 0 ? error_path(argv[1]) : 0;
-}
-static int command_cp(int argc, char *const *argv) {
-    if (argc != 3) return usage("cp", "cp source destination");
-    struct stat source, target;
-    if (stat(argv[1], &source) < 0) return error_path(argv[1]);
-    if (!S_ISREG(source.st_mode)) { fputs("cp: source must be a regular file\n", stderr); return 1; }
-    if (stat(argv[2], &target) == 0 && source.st_dev == target.st_dev &&
-        source.st_ino == target.st_ino) {
-        fputs("cp: source and destination are the same file\n", stderr); return 1;
-    }
-    int in = open(argv[1], O_RDONLY);
-    if (in < 0) return error_path(argv[1]);
-    int out = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, source.st_mode & 0777);
-    if (out < 0) { close(in); return error_path(argv[2]); }
-    int rc = copy_stream(in, out);
-    if (close(out) < 0) { perror("close"); rc = 1; }
-    if (close(in) < 0) { perror("close"); rc = 1; }
-    return rc;
-}
-static int command_cat(int argc, char *const *argv) {
-    if (argc == 1) return copy_stream(STDIN_FILENO, STDOUT_FILENO);
-    int rc = 0;
-    for (int i = 1; i < argc; ++i) {
-        int fd = !strcmp(argv[i], "-") ? STDIN_FILENO : open(argv[i], O_RDONLY);
-        if (fd < 0) { rc = error_path(argv[i]); continue; }
-        if (copy_stream(fd, STDOUT_FILENO)) rc = 1;
-        if (fd != STDIN_FILENO && close(fd) < 0) rc = error_path(argv[i]);
-    }
-    return rc;
-}
-static int grep_stream(FILE *stream, const char *needle, int print_name, const char *name, int *found) {
-    char *line = NULL; size_t cap = 0; ssize_t n;
-    while ((n = getline(&line, &cap, stream)) >= 0) {
-        if (strstr(line, needle)) {
-            *found = 1;
-            if (print_name && printf("%s:", name) < 0) { free(line); return 2; }
-            if (fwrite(line, 1, (size_t)n, stdout) != (size_t)n) { free(line); return 2; }
-            if (n && line[n-1] != '\n') putchar('\n');
-        }
-    }
-    free(line);
-    if (ferror(stream)) { perror(name); return 2; }
-    return 0;
-}
-static int command_grep(int argc, char *const *argv) {
-    if (argc < 2) return usage("grep", "grep pattern [file ...]");
-    int found = 0, error = 0;
-    if (argc == 2) error = grep_stream(stdin, argv[1], 0, "stdin", &found);
-    for (int i = 2; i < argc; ++i) {
-        FILE *fp = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
-        if (!fp) { error_path(argv[i]); error = 2; continue; }
-        int rc = grep_stream(fp, argv[1], argc > 3, argv[i], &found);
-        if (rc) error = rc;
-        if (fp != stdin && fclose(fp) != 0) { perror(argv[i]); error = 2; }
-    }
-    return error ? error : found ? 0 : 1;
-}
+
 int commands_execute(int argc, char *const *argv) {
     if (!argc) return -1;
     const char *cmd = argv[0];
+    if (!strcmp(cmd, "help")) return command_help(argc, argv);
+    if (!strcmp(cmd, "jiwonmin")) return screenshot_execute(argc, argv);
     if (!strcmp(cmd, "pwd")) return command_pwd(argc, argv);
     if (!strcmp(cmd, "ls")) return command_ls(argc, argv);
     if (!strcmp(cmd, "mkdir")) return command_mkdir(argc, argv);

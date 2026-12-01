@@ -1,3 +1,14 @@
 deu-shell
 test-plan
 *.o
+
+# Build outputs
+/jiwonmin-shell
+/deu-shell
+/test-plan
+
+# 테스트 실행 파일
+test-completion
+test-command-check
+test-chain
+test-redirection
